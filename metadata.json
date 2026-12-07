@@ -1,0 +1,6 @@
+{
+  "name": "Shelly BLE",
+  "description": "Controllo locale Bluetooth Low Energy (BLE) per dispositivi Shelly Gen2+ con comandi RPC (Relè, Wi-Fi STA, Access Point, console log).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
