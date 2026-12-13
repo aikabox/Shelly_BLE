@@ -64,4 +64,21 @@
     <string name="cd_ap_icon">Stato Access Point Shelly</string>
     <string name="cd_expand_console">Espandi o comprimi console diagnostica</string>
     <string name="cd_refresh">Aggiorna stato</string>
+    <string name="section_app_update">Aggiornamenti app</string>
+    <string name="label_update_repo">Repository Release</string>
+    <string name="cd_edit_repo">Modifica URL repository</string>
+    <string name="btn_check_updates">Verifica aggiornamenti</string>
+    <string name="btn_checking_updates">Verifica in corso…</string>
+    <string name="btn_install_update">Installa aggiornamento</string>
+    <string name="btn_downloading_update">Download in corso… (%1$d%%)</string>
+    <string name="btn_downloading_indeterminate">Download in corso…</string>
+    <string name="update_current_version">v%1$s</string>
+    <string name="update_up_to_date">App aggiornata (ultima release: v%1$s)</string>
+    <string name="update_available_format">Disponibile v%1$s (%2$s)</string>
+    <string name="update_permission_required">Consenti l\'installazione da questa fonte nelle impostazioni, poi premi Installa aggiornamento.</string>
+    <string name="dialog_edit_repo_title">Modifica repository Release</string>
+    <string name="dialog_edit_repo_label">URL repository o Releases GitHub</string>
+    <string name="dialog_edit_repo_reset">Predefinito</string>
+    <string name="dialog_cancel">Annulla</string>
+    <string name="dialog_save">Salva</string>
 </resources>

@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
-                            viewModel.refreshPermissionsAndBluetooth()
+                            viewModel.onAppResumed()
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
@@ -113,6 +113,9 @@ class MainActivity : ComponentActivity() {
                     onRefreshAll = { viewModel.refreshAll() },
                     onToggleConsole = { viewModel.toggleConsoleExpanded() },
                     onClearLogs = { viewModel.clearLogs() },
+                    onSaveUpdateRepo = { viewModel.saveUpdateRepositoryUrl(it) },
+                    onCheckUpdates = { viewModel.checkForAppUpdates() },
+                    onInstallUpdate = { viewModel.installAppUpdate() },
                 )
             }
         }

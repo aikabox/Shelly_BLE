@@ -103,6 +103,9 @@ fun ShellyHomeScreen(
     onRefreshAll: () -> Unit,
     onToggleConsole: () -> Unit,
     onClearLogs: () -> Unit,
+    onSaveUpdateRepo: (String) -> Boolean,
+    onCheckUpdates: () -> Unit,
+    onInstallUpdate: () -> Unit,
 ) {
     val bgBrush = Brush.verticalGradient(
         colors = listOf(
@@ -245,6 +248,15 @@ fun ShellyHomeScreen(
                             uiState = uiState,
                             onToggleExpand = onToggleConsole,
                             onClearLogs = onClearLogs,
+                        )
+                    }
+
+                    item {
+                        AppUpdateCard(
+                            updateState = uiState.update,
+                            onSaveRepositoryUrl = onSaveUpdateRepo,
+                            onCheckUpdates = onCheckUpdates,
+                            onInstallUpdate = onInstallUpdate,
                         )
                     }
                 }

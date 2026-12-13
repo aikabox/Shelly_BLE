@@ -8,6 +8,8 @@ import com.shellyble.app.ble.DiscoveredBleDevice
 import com.shellyble.app.ble.ShellyBleManager
 import com.shellyble.app.ble.ShellyBleState
 import com.shellyble.app.ble.ShellyRpcCommand
+import com.shellyble.app.update.AppUpdateManager
+import com.shellyble.app.update.AppUpdateState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -20,6 +22,7 @@ data class ShellyUiState(
     val hasBlePermissions: Boolean = false,
     val showOnlyShelly: Boolean = true,
     val isConsoleExpanded: Boolean = false,
+    val update: AppUpdateState = AppUpdateState(),
 ) {
     val visibleDevices: List<DiscoveredBleDevice>
         get() = if (showOnlyShelly) {
@@ -35,6 +38,7 @@ data class ShellyUiState(
 class ShellyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val bleManager = ShellyBleManager(application.applicationContext)
+    private val updateManager = AppUpdateManager(application.applicationContext)
     private val hasPermissions = MutableStateFlow(bleManager.hasRequiredBlePermissions())
     private val showOnlyShelly = MutableStateFlow(true)
     private val consoleExpanded = MutableStateFlow(false)
@@ -44,12 +48,14 @@ class ShellyViewModel(application: Application) : AndroidViewModel(application) 
         hasPermissions,
         showOnlyShelly,
         consoleExpanded,
-    ) { ble, perms, filterShelly, expanded ->
+        updateManager.state,
+    ) { ble, perms, filterShelly, expanded, update ->
         ShellyUiState(
             ble = ble,
             hasBlePermissions = perms,
             showOnlyShelly = filterShelly,
             isConsoleExpanded = expanded,
+            update = update,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -57,6 +63,7 @@ class ShellyViewModel(application: Application) : AndroidViewModel(application) 
         initialValue = ShellyUiState(
             ble = bleManager.state.value,
             hasBlePermissions = bleManager.hasRequiredBlePermissions(),
+            update = updateManager.state.value,
         ),
     )
 
@@ -161,8 +168,24 @@ class ShellyViewModel(application: Application) : AndroidViewModel(application) 
         bleManager.clearLogs()
     }
 
+    fun saveUpdateRepositoryUrl(url: String): Boolean = updateManager.updateRepositoryUrl(url)
+
+    fun checkForAppUpdates() {
+        updateManager.checkForUpdates()
+    }
+
+    fun installAppUpdate() {
+        updateManager.downloadAndInstallUpdate()
+    }
+
+    fun onAppResumed() {
+        refreshPermissionsAndBluetooth()
+        updateManager.onAppResumed()
+    }
+
     override fun onCleared() {
         super.onCleared()
         bleManager.close()
+        updateManager.close()
     }
 }

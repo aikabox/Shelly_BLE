@@ -3,7 +3,7 @@
 Applicazione Android leggera in Kotlin e Jetpack Compose per il controllo locale tramite **Bluetooth Low Energy (BLE RPC)** dei dispositivi **Shelly Gen2+**.
 
 - **Pacchetto Android**: `com.shellyble.app`
-- **Versione corrente**: `1.0.0`
+- **Versione corrente**: `1.0.1`
 
 ## Funzionalità principali
 
@@ -15,7 +15,7 @@ Applicazione Android leggera in Kotlin e Jetpack Compose per il controllo locale
 
 ## Scaricare l'APK pronto all'installazione
 
-Ad ogni `push` sul branch principale (`main` / `master`) o su un tag `v*`, la GitHub Action `.github/workflows/release-apk.yml` esegue i test, compila l'APK Release firmato e lo pubblica automaticamente nella sezione **Releases** del repository (`ShellyBLE-v1.0.0.apk`).
+Ad ogni `push` sul branch principale (`main` / `master`) o su un tag `v*`, la GitHub Action `.github/workflows/release-apk.yml` esegue i test, compila l'APK Release firmato e lo pubblica automaticamente nella sezione **Releases** del repository (`ShellyBLE-v1.0.1.apk`).
 
 1. Apri la scheda **Releases** del repository GitHub.
 2. Scarica il file `.apk` allegato all'ultima release.

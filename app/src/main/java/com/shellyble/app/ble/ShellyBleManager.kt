@@ -87,6 +87,10 @@ class ShellyBleManager(private val context: Context) {
 
     private var scanner: BluetoothLeScanner? = null
     private var scanTimeoutJob: Job? = null
+    private var connectJob: Job? = null
+    private var gattSetupJob: Job? = null
+
+    @Volatile
     private var activeGatt: BluetoothGatt? = null
     private var negotiatedMtu: Int = 23
 
@@ -97,19 +101,19 @@ class ShellyBleManager(private val context: Context) {
     private val commandChannel = Channel<ShellyRpcCommand>(Channel.UNLIMITED)
 
     @Volatile
-    private var pendingServicesReady: CompletableDeferred<Boolean>? = null
+    private var pendingServicesReady: CompletableDeferred<Int>? = null
 
     @Volatile
     private var pendingMtuReady: CompletableDeferred<Int>? = null
 
     @Volatile
-    private var pendingCharWrite: CompletableDeferred<Boolean>? = null
+    private var pendingCharWrite: CompletableDeferred<Int>? = null
 
     @Volatile
     private var pendingCharRead: CompletableDeferred<ByteArray?>? = null
 
     @Volatile
-    private var pendingDescriptorWrite: CompletableDeferred<Boolean>? = null
+    private var pendingDescriptorWrite: CompletableDeferred<Int>? = null
 
     @Volatile
     private var latestRxLengthNotification: Int = 0
@@ -157,7 +161,9 @@ class ShellyBleManager(private val context: Context) {
             _state.update { it.copy(statusMessage = "Permessi Bluetooth mancanti") }
             return
         }
-        if (_state.value.connectionState == BleConnectionState.CONNECTED) {
+        if (_state.value.connectionState == BleConnectionState.CONNECTED ||
+            _state.value.connectionState == BleConnectionState.CONNECTING
+        ) {
             disconnect()
         }
 
@@ -239,7 +245,10 @@ class ShellyBleManager(private val context: Context) {
             return
         }
 
+        val wasScanning = _state.value.connectionState == BleConnectionState.SCANNING
+        val hadActiveGatt = activeGatt != null
         stopScanInternal()
+        connectJob?.cancel()
         closeGattInternal()
 
         val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull()
@@ -263,12 +272,48 @@ class ShellyBleManager(private val context: Context) {
         }
         appendLog("CONN: Connessione a $address...")
 
-        activeGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        connectJob = scope.launch {
+            if (wasScanning || hadActiveGatt) {
+                // Give Android's Bluetooth stack a brief breath after stopping scan / closing old GATT.
+                delay(200L)
+            }
+            if (_state.value.connectionState != BleConnectionState.CONNECTING) return@launch
+
+            val gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            if (gatt == null) {
+                appendLog("ERR: Impossibile avviare connectGatt")
+                _state.update {
+                    it.copy(
+                        connectionState = BleConnectionState.DISCONNECTED,
+                        statusMessage = "Connessione BLE non avviata",
+                    )
+                }
+                return@launch
+            }
+            activeGatt = gatt
+
+            // Watchdog in case weak signal prevents onConnectionStateChange from firing.
+            delay(12_000L)
+            if (activeGatt === gatt && _state.value.connectionState == BleConnectionState.CONNECTING) {
+                appendLog("ERR: Timeout connessione BLE (12 s)")
+                closeGattInternal()
+                _state.update {
+                    it.copy(
+                        connectionState = BleConnectionState.DISCONNECTED,
+                        connectedDeviceName = null,
+                        isBusy = false,
+                        statusMessage = "Timeout connessione BLE: riprova più vicino",
+                    )
+                }
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
         stopScanInternal()
+        connectJob?.cancel()
+        connectJob = null
         closeGattInternal()
         _state.update {
             it.copy(
@@ -289,22 +334,30 @@ class ShellyBleManager(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun closeGattInternal() {
+        gattSetupJob?.cancel()
+        gattSetupJob = null
         txControlChar = null
         rxControlChar = null
         rpcDataChar = null
-        pendingServicesReady?.complete(false)
-        pendingMtuReady?.complete(23)
-        pendingCharWrite?.complete(false)
-        pendingCharRead?.complete(null)
-        pendingDescriptorWrite?.complete(false)
 
-        if (hasConnectPermissionSafe()) {
+        pendingServicesReady?.complete(GATT_INTERNAL_ABORTED)
+        pendingMtuReady?.complete(23)
+        pendingCharWrite?.complete(GATT_INTERNAL_ABORTED)
+        pendingCharRead?.complete(null)
+        pendingDescriptorWrite?.complete(GATT_INTERNAL_ABORTED)
+
+        while (commandChannel.tryReceive().isSuccess) {
+            // Drain stale commands from previous session
+        }
+
+        val gattToClose = activeGatt
+        activeGatt = null
+        if (gattToClose != null && hasConnectPermissionSafe()) {
             runCatching {
-                activeGatt?.disconnect()
-                activeGatt?.close()
+                gattToClose.disconnect()
+                gattToClose.close()
             }
         }
-        activeGatt = null
     }
 
     fun sendCommand(command: ShellyRpcCommand) {
@@ -321,6 +374,7 @@ class ShellyBleManager(private val context: Context) {
 
     fun close() {
         stopScanInternal()
+        connectJob?.cancel()
         closeGattInternal()
         commandChannel.close()
         scope.cancel()
@@ -373,7 +427,15 @@ class ShellyBleManager(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (gatt !== activeGatt) {
+                if (hasConnectPermissionSafe()) {
+                    runCatching { gatt.close() }
+                }
+                return
+            }
+
             if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
+                connectJob?.cancel()
                 appendLog("ERR: GATT disconnesso (status=$status)")
                 closeGattInternal()
                 _state.update {
@@ -394,6 +456,7 @@ class ShellyBleManager(private val context: Context) {
             }
 
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                connectJob?.cancel()
                 val deviceName = if (hasConnectPermissionSafe()) {
                     gatt.device?.name ?: gatt.device?.address ?: "Shelly"
                 } else {
@@ -401,7 +464,15 @@ class ShellyBleManager(private val context: Context) {
                 }
                 appendLog("CONN: Connesso a $deviceName, richiesta MTU 500...")
 
-                scope.launch {
+                gattSetupJob?.cancel()
+                gattSetupJob = scope.launch {
+                    if (hasConnectPermissionSafe()) {
+                        runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+                    }
+                    // Allow link-layer connection parameter negotiation to settle before GATT requests.
+                    delay(200L)
+                    if (gatt !== activeGatt) return@launch
+
                     val mtuDeferred = CompletableDeferred<Int>().also { pendingMtuReady = it }
                     val mtuRequested = if (hasConnectPermissionSafe()) {
                         gatt.requestMtu(500)
@@ -409,25 +480,25 @@ class ShellyBleManager(private val context: Context) {
                         false
                     }
                     negotiatedMtu = if (mtuRequested) {
-                        withTimeoutOrNull(2500L) { mtuDeferred.await() } ?: 23
+                        withTimeoutOrNull(3000L) { mtuDeferred.await() } ?: 23
                     } else {
                         23
                     }
                     appendLog("GATT: MTU negoziato = $negotiatedMtu")
 
-                    val servicesDeferred = CompletableDeferred<Boolean>().also { pendingServicesReady = it }
-                    val discovering = if (hasConnectPermissionSafe()) gatt.discoverServices() else false
-                    val discovered = if (discovering) {
-                        withTimeoutOrNull(5000L) { servicesDeferred.await() } ?: false
-                    } else {
-                        false
-                    }
+                    // Short pause after MTU exchange avoids GATT busy races on Shelly Gen3 / Android.
+                    delay(150L)
+                    if (gatt !== activeGatt) return@launch
+
+                    val discovered = discoverShellyServicesWithRetry(gatt)
+                    if (gatt !== activeGatt) return@launch
 
                     if (!discovered) {
                         appendLog("ERR: Servizio Shelly RPC non trovato")
                         _state.update {
                             it.copy(
                                 connectionState = BleConnectionState.DISCONNECTED,
+                                connectedDeviceName = null,
                                 statusMessage = "Servizio Shelly BLE RPC non trovato su questo dispositivo",
                             )
                         }
@@ -436,6 +507,8 @@ class ShellyBleManager(private val context: Context) {
                     }
 
                     enableRxControlNotificationsIfSupported(gatt)
+                    delay(150L)
+                    if (gatt !== activeGatt) return@launch
 
                     _state.update {
                         it.copy(
@@ -451,6 +524,7 @@ class ShellyBleManager(private val context: Context) {
                     commandChannel.trySend(ShellyRpcCommand.WifiGetConfig)
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                connectJob?.cancel()
                 closeGattInternal()
                 _state.update {
                     it.copy(
@@ -469,25 +543,13 @@ class ShellyBleManager(private val context: Context) {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (gatt !== activeGatt) return
             pendingMtuReady?.complete(if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                pendingServicesReady?.complete(false)
-                return
-            }
-            val rpcService = gatt.getService(ShellyBleUuids.SERVICE_UUID)
-            if (rpcService == null) {
-                pendingServicesReady?.complete(false)
-                return
-            }
-            txControlChar = rpcService.getCharacteristic(ShellyBleUuids.TX_CONTROL_UUID)
-            rxControlChar = rpcService.getCharacteristic(ShellyBleUuids.RX_CONTROL_UUID)
-            rpcDataChar = rpcService.getCharacteristic(ShellyBleUuids.RPC_DATA_UUID)
-
-            val valid = txControlChar != null && rpcDataChar != null
-            pendingServicesReady?.complete(valid)
+            if (gatt !== activeGatt) return
+            pendingServicesReady?.complete(status)
         }
 
         override fun onCharacteristicWrite(
@@ -495,7 +557,8 @@ class ShellyBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            pendingCharWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            if (gatt !== activeGatt) return
+            pendingCharWrite?.complete(status)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -504,6 +567,7 @@ class ShellyBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (gatt !== activeGatt) return
             @Suppress("DEPRECATION")
             val value = if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value else null
             pendingCharRead?.complete(value)
@@ -515,6 +579,7 @@ class ShellyBleManager(private val context: Context) {
             value: ByteArray,
             status: Int,
         ) {
+            if (gatt !== activeGatt) return
             pendingCharRead?.complete(if (status == BluetoothGatt.GATT_SUCCESS) value else null)
         }
 
@@ -523,6 +588,7 @@ class ShellyBleManager(private val context: Context) {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
+            if (gatt !== activeGatt) return
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: return
             handleCharacteristicNotification(characteristic, value)
@@ -533,6 +599,7 @@ class ShellyBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
+            if (gatt !== activeGatt) return
             handleCharacteristicNotification(characteristic, value)
         }
 
@@ -541,7 +608,64 @@ class ShellyBleManager(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
-            pendingDescriptorWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            if (gatt !== activeGatt) return
+            pendingDescriptorWrite?.complete(status)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun discoverShellyServicesWithRetry(gatt: BluetoothGatt): Boolean {
+        repeat(2) { attempt ->
+            if (gatt !== activeGatt || !hasConnectPermissionSafe()) return false
+            if (attempt > 0) {
+                appendLog("GATT: Nuovo tentativo discovery servizi...")
+                refreshDeviceCache(gatt)
+                delay(350L)
+                if (gatt !== activeGatt) return false
+            }
+
+            val servicesDeferred = CompletableDeferred<Int>().also { pendingServicesReady = it }
+            val started = gatt.discoverServices()
+            if (!started) {
+                delay(250L)
+                return@repeat
+            }
+
+            val status = withTimeoutOrNull(8000L) { servicesDeferred.await() }
+            if (gatt !== activeGatt) return false
+
+            if (status == BluetoothGatt.GATT_SUCCESS && bindShellyCharacteristics(gatt)) {
+                return true
+            }
+
+            if (status == null) {
+                appendLog("WARN: Timeout discovery servizi (tentativo ${attempt + 1}/2)")
+            } else if (status != BluetoothGatt.GATT_SUCCESS) {
+                appendLog("WARN: Discovery servizi status=$status (tentativo ${attempt + 1}/2)")
+            } else {
+                appendLog("WARN: Servizio Shelly UUID non presente in cache (tentativo ${attempt + 1}/2)")
+            }
+        }
+        return false
+    }
+
+    private fun bindShellyCharacteristics(gatt: BluetoothGatt): Boolean {
+        val rpcService = gatt.getService(ShellyBleUuids.SERVICE_UUID) ?: return false
+        val tx = rpcService.getCharacteristic(ShellyBleUuids.TX_CONTROL_UUID)
+        val rx = rpcService.getCharacteristic(ShellyBleUuids.RX_CONTROL_UUID)
+        val data = rpcService.getCharacteristic(ShellyBleUuids.RPC_DATA_UUID)
+        if (tx == null || data == null) return false
+        txControlChar = tx
+        rxControlChar = rx
+        rpcDataChar = data
+        return true
+    }
+
+    @SuppressLint("DiscouragedPrivateApi")
+    private fun refreshDeviceCache(gatt: BluetoothGatt) {
+        runCatching {
+            val refreshMethod = gatt.javaClass.getMethod("refresh")
+            refreshMethod.invoke(gatt)
         }
     }
 
@@ -572,10 +696,10 @@ class ShellyBleManager(private val context: Context) {
             BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
         }
 
-        val deferred = CompletableDeferred<Boolean>().also { pendingDescriptorWrite = it }
+        val deferred = CompletableDeferred<Int>().also { pendingDescriptorWrite = it }
         val started = writeDescriptorCompat(gatt, cccd, descriptorValue)
         if (started) {
-            withTimeoutOrNull(2000L) { deferred.await() }
+            withTimeoutOrNull(2500L) { deferred.await() }
         }
     }
 
@@ -604,17 +728,17 @@ class ShellyBleManager(private val context: Context) {
 
             latestRxLengthNotification = 0
 
-            val writeLenOk = writeCharacteristicCompat(gatt, txCtrl, lenBytes)
-            if (!writeLenOk) {
-                appendLog("ERR: Scrittura lunghezza su TX_CONTROL fallita")
-                _state.update { it.copy(statusMessage = "Errore invio lunghezza su TX_CONTROL") }
+            val writeLenStatus = writeCharacteristicWithRetry(gatt, txCtrl, lenBytes)
+            if (writeLenStatus != BluetoothGatt.GATT_SUCCESS) {
+                appendLog("ERR: Scrittura lunghezza su TX_CONTROL fallita (code=$writeLenStatus)")
+                _state.update { it.copy(statusMessage = "Errore invio lunghezza su TX_CONTROL ($writeLenStatus)") }
                 return
             }
 
-            val writeDataOk = writeCharacteristicCompat(gatt, rpcData, payload)
-            if (!writeDataOk) {
-                appendLog("ERR: Scrittura payload su RPC_DATA fallita")
-                _state.update { it.copy(statusMessage = "Errore invio comando su RPC_DATA") }
+            val writeDataStatus = writeCharacteristicWithRetry(gatt, rpcData, payload)
+            if (writeDataStatus != BluetoothGatt.GATT_SUCCESS) {
+                appendLog("ERR: Scrittura payload su RPC_DATA fallita (code=$writeDataStatus)")
+                _state.update { it.copy(statusMessage = "Errore invio comando su RPC_DATA ($writeDataStatus)") }
                 return
             }
 
@@ -626,7 +750,7 @@ class ShellyBleManager(private val context: Context) {
                         expectedResponseLen = latestRxLengthNotification
                         return@repeat
                     }
-                    delay(if (attempt == 0) 60L else 80L)
+                    delay(if (attempt == 0) 60L else 90L)
                     val lenBuf = readCharacteristicCompat(gatt, rxCtrl)
                     if (lenBuf != null && lenBuf.size >= 4) {
                         val parsedLen = ShellyProtocolCodec.decodeLengthBigEndian(lenBuf)
@@ -694,9 +818,30 @@ class ShellyBleManager(private val context: Context) {
 
                 else -> Unit
             }
+
+            // Brief pause between back-to-back RPC commands reduces GATT busy collisions.
+            delay(40L)
         } finally {
             _state.update { it.copy(isBusy = false) }
         }
+    }
+
+    private suspend fun writeCharacteristicWithRetry(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        data: ByteArray,
+    ): Int {
+        var lastCode = GATT_INTERNAL_ABORTED
+        val backoffMs = longArrayOf(120L, 220L, 350L)
+        for (attempt in 0..backoffMs.size) {
+            if (gatt !== activeGatt) return GATT_INTERNAL_ABORTED
+            lastCode = writeCharacteristicCompat(gatt, characteristic, data)
+            if (lastCode == BluetoothGatt.GATT_SUCCESS) return BluetoothGatt.GATT_SUCCESS
+            if (attempt < backoffMs.size) {
+                delay(backoffMs[attempt])
+            }
+        }
+        return lastCode
     }
 
     @SuppressLint("MissingPermission")
@@ -704,25 +849,33 @@ class ShellyBleManager(private val context: Context) {
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
         data: ByteArray,
-    ): Boolean {
-        if (!hasConnectPermissionSafe()) return false
-        val deferred = CompletableDeferred<Boolean>().also { pendingCharWrite = it }
-        val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(
-                characteristic,
-                data,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-            ) == BluetoothStatusCodes.SUCCESS
+    ): Int {
+        if (!hasConnectPermissionSafe() || gatt !== activeGatt) return GATT_INTERNAL_ABORTED
+        val writeType = if ((characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else if ((characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+
+        val deferred = CompletableDeferred<Int>().also { pendingCharWrite = it }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val initiateCode = gatt.writeCharacteristic(characteristic, data, writeType)
+            if (initiateCode != BluetoothStatusCodes.SUCCESS) {
+                return initiateCode
+            }
         } else {
             @Suppress("DEPRECATION")
-            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            characteristic.writeType = writeType
             @Suppress("DEPRECATION")
             characteristic.value = data
             @Suppress("DEPRECATION")
-            gatt.writeCharacteristic(characteristic)
+            if (!gatt.writeCharacteristic(characteristic)) {
+                return GATT_INITIATE_FAILED
+            }
         }
-        if (!initiated) return false
-        return withTimeoutOrNull(3500L) { deferred.await() } ?: false
+        return withTimeoutOrNull(3500L) { deferred.await() } ?: GATT_TIMEOUT
     }
 
     @SuppressLint("MissingPermission")
@@ -730,7 +883,7 @@ class ShellyBleManager(private val context: Context) {
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
     ): ByteArray? {
-        if (!hasConnectPermissionSafe()) return null
+        if (!hasConnectPermissionSafe() || gatt !== activeGatt) return null
         val deferred = CompletableDeferred<ByteArray?>().also { pendingCharRead = it }
         val initiated = gatt.readCharacteristic(characteristic)
         if (!initiated) return null
@@ -761,5 +914,11 @@ class ShellyBleManager(private val context: Context) {
             val updated = (current.rpcLog + formatted).takeLast(200)
             current.copy(rpcLog = updated)
         }
+    }
+
+    private companion object {
+        const val GATT_INITIATE_FAILED = -1
+        const val GATT_TIMEOUT = -2
+        const val GATT_INTERNAL_ABORTED = -3
     }
 }
